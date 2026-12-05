@@ -2,7 +2,7 @@ import { useSignal } from '@preact/signals';
 
 interface CreateNoteModalProps {
   isOpen: boolean;
-  onClickSave: (newNoteName: string) => Promise<void>;
+  onClickSave: (newNoteName: string) => void;
   onClose: () => void;
 }
 
@@ -14,7 +14,7 @@ export default function CreateNoteModal(
   return (
     <>
       <section
-        class={`fixed ${isOpen ? 'block' : 'hidden'} z-40 w-screen h-screen inset-0 bg-gray-900 bg-opacity-60`}
+        class={`fixed ${isOpen ? 'block' : 'hidden'} z-40 w-screen h-screen inset-0 bg-gray-900/60`}
       >
       </section>
 

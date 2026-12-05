@@ -1,12 +1,12 @@
-import { decodeBase64Url, encodeBase64Url } from 'std/encoding/base64url.ts';
-import { decodeBase64 } from 'std/encoding/base64.ts';
-import { Cookie, getCookies, setCookie } from 'std/http/cookie.ts';
-import 'std/dotenv/load.ts';
+import { decodeBase64, decodeBase64Url, encodeBase64Url } from '@std/encoding';
+import { Cookie, getCookies, setCookie } from '@std/http';
+import '@std/dotenv/load';
 
-import { generateHash, isRunningLocally } from './utils/misc.ts';
-import { User, UserSession } from './types.ts';
-import { UserModel, UserSessionModel, validateUserAndSession } from './models/user.ts';
-import { AppConfig } from './config.ts';
+import { generateHash, isRunningLocally } from '/public/ts/utils/misc.ts';
+import { getSafeRedirectUrl } from '/public/ts/utils/redirect.ts';
+import { User, UserSession } from '/lib/types.ts';
+import { UserModel, UserSessionModel, validateUserAndSession } from '/lib/models/user.ts';
+import { AppConfig } from '/lib/config.ts';
 
 export const JWT_SECRET = Deno.env.get('JWT_SECRET') || '';
 export const PASSWORD_SALT = Deno.env.get('PASSWORD_SALT') || '';
@@ -70,16 +70,22 @@ export async function resolveCookieDomain(request: Request) {
 export async function getDataFromRequest(
   request: Request,
 ): Promise<{ user: User; session: UserSession | undefined; tokenData?: JwtData['data'] } | null> {
-  const cookies = getCookies(request.headers);
-  const authorizationHeader = request.headers.get('authorization');
+  try {
+    const cookies = getCookies(request.headers);
 
-  if (cookies[COOKIE_NAME]) {
-    const result = await getDataFromCookie(cookies[COOKIE_NAME]);
+    if (cookies[COOKIE_NAME]) {
+      const result = await getDataFromCookie(cookies[COOKIE_NAME]);
 
-    if (result) {
-      return result;
+      if (result) {
+        return result;
+      }
     }
+  } catch (error) {
+    // Don't crash on potentially-troublesome Cookie headers (https://github.com/bewcloud/bewcloud/issues/162)
+    console.error(error);
   }
+
+  const authorizationHeader = request.headers.get('authorization');
 
   if (authorizationHeader) {
     const result = await getDataFromAuthorizationHeader(authorizationHeader);
@@ -145,6 +151,27 @@ async function getDataFromCookie(
   return null;
 }
 
+// The upload service worker's queue outlives the page that created it, so every queued request is tagged with the session that enqueued it, and the upload endpoints refuse tags that don't match the cookie they're now being sent with. It's a hash so a page never exposes the raw session id to its own JS.
+export async function generateUploadSessionTag(sessionId?: string): Promise<string> {
+  if (!sessionId) {
+    return '';
+  }
+
+  return await generateHash(`${sessionId}:${PASSWORD_SALT}`, 'SHA-256');
+}
+
+// Cookie sessions must send a matching tag. No session (basic auth) skips the check, including empty tags.
+export async function isUploadSessionTagValid(
+  uploadSessionTag: string | null | undefined,
+  sessionId?: string,
+): Promise<boolean> {
+  if (!sessionId) {
+    return true;
+  }
+
+  return uploadSessionTag === await generateUploadSessionTag(sessionId);
+}
+
 export async function generateToken<T = JwtData>(tokenData: T): Promise<string> {
   const key = await generateKey(JWT_SECRET);
 
@@ -158,7 +185,7 @@ export async function logoutUser(request: Request) {
 
   const cookies = getCookies(request.headers);
 
-  const result = await getDataFromCookie(cookies[COOKIE_NAME]);
+  const result = await getDataFromCookie(cookies[COOKIE_NAME] ?? '');
 
   if (!result || !result.tokenData?.session_id || !result.user) {
     throw new Error('Invalid session');
@@ -205,7 +232,7 @@ export async function createSessionResponse(
 ) {
   const response = new Response('Logged In', {
     status: 303,
-    headers: { 'Location': urlToRedirectTo, 'Content-Type': 'text/html; charset=utf-8' },
+    headers: { 'Location': getSafeRedirectUrl(urlToRedirectTo), 'Content-Type': 'text/html; charset=utf-8' },
   });
 
   const responseWithCookie = await createSessionCookie(request, user, response);

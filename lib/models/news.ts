@@ -1,4 +1,4 @@
-import { Feed } from 'https://deno.land/x/rss@1.0.0/mod.ts';
+import { Feed } from '@mikaelporttila/rss';
 
 import Database, { sql } from '/lib/interfaces/database.ts';
 import Locker from '/lib/interfaces/locker.ts';
@@ -136,7 +136,7 @@ export class FeedModel {
           feedArticle.id;
 
         // Fix relative URLs in the feeds
-        if (url.startsWith('/')) {
+        if (url!.startsWith('/')) {
           const feedUrl = new URL(newsFeed.feed_url);
           url = `${feedUrl.origin}${url}`;
         }
@@ -211,7 +211,18 @@ export class ArticleModel {
       ],
     );
 
-    return articles;
+    return sanitizeArticles(articles);
+  }
+
+  static async listUnread(userId: string) {
+    const articles = await db.query<NewsFeedArticle>(
+      sql`SELECT * FROM "bewcloud_news_feed_articles" WHERE "user_id" = $1 AND "is_read" = FALSE ORDER BY "article_date" DESC`,
+      [
+        userId,
+      ],
+    );
+
+    return sanitizeArticles(articles);
   }
 
   static async listByFeedId(feedId: string) {
@@ -222,7 +233,7 @@ export class ArticleModel {
       ],
     );
 
-    return articles;
+    return sanitizeArticles(articles);
   }
 
   static async get(id: string, userId: string) {
@@ -283,7 +294,21 @@ export class ArticleModel {
     );
   }
 
-  static async markAllRead(userId: string) {
+  static async markAllRead(userId: string, feedId?: string) {
+    if (feedId) {
+      await db.query(
+        sql`UPDATE "bewcloud_news_feed_articles" SET
+            "is_read" = TRUE
+          WHERE "user_id" = $1 AND "feed_id" = $2`,
+        [
+          userId,
+          feedId,
+        ],
+      );
+
+      return;
+    }
+
     await db.query(
       sql`UPDATE "bewcloud_news_feed_articles" SET
           "is_read" = TRUE
@@ -293,6 +318,15 @@ export class ArticleModel {
       ],
     );
   }
+}
+
+function sanitizeArticles(articles: NewsFeedArticle[]): Promise<NewsFeedArticle[]> {
+  return Promise.all(
+    articles.map(async (article) => ({
+      ...article,
+      article_summary: await parseTextFromHtml(article.article_summary),
+    })),
+  );
 }
 
 async function fetchNewsArticles(newsFeed: NewsFeed): Promise<Feed['entries'] | JsonFeed['items']> {

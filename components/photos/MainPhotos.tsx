@@ -1,81 +1,87 @@
 import { useSignal } from '@preact/signals';
 
 import { Directory, DirectoryFile } from '/lib/types.ts';
-import { ResponseBody as UploadResponseBody } from '/routes/api/files/upload.tsx';
 import {
   RequestBody as CreateDirectoryRequestBody,
   ResponseBody as CreateDirectoryResponseBody,
-} from '/routes/api/files/create-directory.tsx';
+} from '/pages/api/files/create-directory.ts';
+import { useUploadQueue } from '/components/files/useUploadQueue.ts';
+import { useDragAndDropUpload } from '/components/files/useDragAndDropUpload.ts';
+import FileConflictModal from '/components/files/FileConflictModal.tsx';
 import CreateDirectoryModal from '/components/files/CreateDirectoryModal.tsx';
 import ListFiles from '/components/files/ListFiles.tsx';
 import FilesBreadcrumb from '/components/files/FilesBreadcrumb.tsx';
 import ListPhotos from '/components/photos/ListPhotos.tsx';
+import { isPhotoFile, PHOTO_EXTENSIONS } from '/public/ts/utils/photos.ts';
+import { formatUploadError } from '/public/ts/utils/files.ts';
 
 interface MainPhotosProps {
   initialDirectories: Directory[];
   initialFiles: DirectoryFile[];
   initialPath: string;
+  uploadSessionTag?: string;
 }
 
-export default function MainPhotos({ initialDirectories, initialFiles, initialPath }: MainPhotosProps) {
+export default function MainPhotos(
+  { initialDirectories, initialFiles, initialPath, uploadSessionTag }: MainPhotosProps,
+) {
   const isAdding = useSignal<boolean>(false);
-  const isUploading = useSignal<boolean>(false);
   const directories = useSignal<Directory[]>(initialDirectories);
   const files = useSignal<DirectoryFile[]>(initialFiles);
   const path = useSignal<string>(initialPath);
   const areNewOptionsOption = useSignal<boolean>(false);
   const isNewDirectoryModalOpen = useSignal<boolean>(false);
 
+  // Existing files are handled by useDragAndDropUpload's conflict prompt, so the queue doesn't skip them itself.
+  const { isUploading, uploadProgress, uploadError, enqueueUpload } = useUploadQueue({
+    isEnabled: true,
+    path,
+    files,
+    directories,
+    uploadSessionTag,
+    uploadKind: 'photo',
+    checkExistingFiles: false,
+  });
+
+  const {
+    isResolvingConflicts,
+    resolveProgress,
+    skippedFilesNotice,
+    isDraggingOver,
+    fileConflictModal,
+    uploadFiles,
+    handleDragEnter,
+    handleDragLeave,
+    handleDragOver,
+    handleDrop,
+  } = useDragAndDropUpload({
+    path,
+    uploadError,
+    enqueueUpload,
+    onBeforeUpload: () => {
+      areNewOptionsOption.value = false;
+    },
+    fileFilter: isPhotoFile,
+    sessionTag: uploadSessionTag ?? '',
+  });
+
   function onClickUploadFile() {
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
     fileInput.multiple = true;
-    fileInput.accept = 'image/*,video/*';
+    // Extensions too, since the OS may not label e.g. HEIC as an image.
+    fileInput.accept = ['image/*', 'video/*', ...PHOTO_EXTENSIONS.map((extension) => `.${extension}`)].join(',');
     fileInput.click();
 
     fileInput.onchange = async (event) => {
       const chosenFilesList = (event.target as HTMLInputElement)?.files!;
+      const chosenFiles = Array.from(chosenFilesList).filter(Boolean);
 
-      const chosenFiles = Array.from(chosenFilesList);
-
-      isUploading.value = true;
-
-      for (const chosenFile of chosenFiles) {
-        if (!chosenFile) {
-          continue;
-        }
-
-        areNewOptionsOption.value = false;
-
-        const requestBody = new FormData();
-        requestBody.set('parent_path', path.value);
-        requestBody.set('path_in_view', path.value);
-        requestBody.set('name', chosenFile.name);
-        requestBody.set('contents', chosenFile);
-
-        try {
-          const response = await fetch(`/api/files/upload`, {
-            method: 'POST',
-            body: requestBody,
-          });
-
-          if (!response.ok) {
-            throw new Error(`Failed to upload photo. ${response.statusText} ${await response.text()}`);
-          }
-
-          const result = await response.json() as UploadResponseBody;
-
-          if (!result.success) {
-            throw new Error('Failed to upload photo!');
-          }
-
-          files.value = [...result.newFiles];
-        } catch (error) {
-          console.error(error);
-        }
+      if (chosenFiles.length === 0) {
+        return;
       }
 
-      isUploading.value = false;
+      await uploadFiles(chosenFiles);
     };
   }
 
@@ -139,7 +145,30 @@ export default function MainPhotos({ initialDirectories, initialFiles, initialPa
   }
 
   return (
-    <>
+    <div
+      class='relative'
+      onDragEnter={handleDragEnter}
+      onDragLeave={handleDragLeave}
+      onDragOver={handleDragOver}
+      onDrop={handleDrop}
+    >
+      {/* Drag and drop overlay */}
+      {isDraggingOver.value && (
+        <div class='fixed inset-0 z-50 bg-black/50 flex items-center justify-center'>
+          <div class='bg-[#51A4FB] text-white p-8 rounded-lg border-2 border-dashed border-white max-w-md text-center'>
+            <img
+              src='/public/images/add.svg'
+              alt='Upload'
+              class='white mx-auto mb-4'
+              width={48}
+              height={48}
+            />
+            <h3 class='text-xl font-semibold mb-2'>Drop photos here to upload</h3>
+            <p class='text-sm opacity-90'>Release to upload images and videos to the current directory</p>
+          </div>
+        </div>
+      )}
+
       <section class='flex flex-row items-center justify-between mb-4'>
         <section class='flex items-center justify-end w-full'>
           <FilesBreadcrumb path={path.value} isShowingPhotos />
@@ -156,9 +185,11 @@ export default function MainPhotos({ initialDirectories, initialFiles, initialPa
                 onClick={() => toggleNewOptionsDropdown()}
               >
                 <img
-                  src='/images/add.svg'
+                  src='/public/images/add.svg'
                   alt='Add new file or directory'
-                  class={`white ${isAdding.value || isUploading.value ? 'animate-spin' : ''}`}
+                  class={`white ${
+                    isAdding.value || isUploading.value || isResolvingConflicts.value ? 'animate-spin' : ''
+                  }`}
                   width={20}
                   height={20}
                 />
@@ -166,7 +197,7 @@ export default function MainPhotos({ initialDirectories, initialFiles, initialPa
             </div>
 
             <div
-              class={`absolute right-0 z-10 mt-2 w-44 origin-top-right rounded-md bg-slate-700 shadow-lg ring-1 ring-black ring-opacity-15 focus:outline-none ${
+              class={`absolute right-0 z-10 mt-2 w-44 origin-top-right rounded-md bg-slate-700 shadow-lg ring-1 ring-black/15 focus:outline-none ${
                 !areNewOptionsOption.value ? 'hidden' : ''
               }`}
               role='menu'
@@ -212,19 +243,48 @@ export default function MainPhotos({ initialDirectories, initialFiles, initialPa
           {isAdding.value
             ? (
               <>
-                <img src='/images/loading.svg' class='white mr-2' width={18} height={18} />Creating...
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />Creating...
+              </>
+            )
+            : null}
+          {isResolvingConflicts.value
+            ? (
+              <>
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />
+                {resolveProgress.value || 'Preparing upload...'}
               </>
             )
             : null}
           {isUploading.value
             ? (
               <>
-                <img src='/images/loading.svg' class='white mr-2' width={18} height={18} />Uploading...
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />
+                <span class='truncate min-w-0'>{uploadProgress.value || 'Uploading...'}</span>
               </>
             )
             : null}
-          {!isAdding.value && !isUploading.value ? <>&nbsp;</> : null}
+          {!isAdding.value && !isResolvingConflicts.value && !isUploading.value ? <>&nbsp;</> : null}
         </span>
+
+        {uploadError.value
+          ? (
+            <span class='flex justify-end items-center text-sm mt-1 mx-2 text-red-400'>
+              <span class='truncate min-w-0' title={formatUploadError(uploadError.value)}>
+                {formatUploadError(uploadError.value)}
+              </span>
+            </span>
+          )
+          : null}
+
+        {skippedFilesNotice.value
+          ? (
+            <span class='flex justify-end items-center text-sm mt-1 mx-2 text-red-400'>
+              <span class='truncate min-w-0' title={`Upload partially successful: ${skippedFilesNotice.value}`}>
+                Upload partially successful: {skippedFilesNotice.value}
+              </span>
+            </span>
+          )
+          : null}
       </section>
 
       <CreateDirectoryModal
@@ -232,6 +292,16 @@ export default function MainPhotos({ initialDirectories, initialFiles, initialPa
         onClickSave={onClickSaveDirectory}
         onClose={onCloseCreateDirectory}
       />
-    </>
+
+      <FileConflictModal
+        isOpen={fileConflictModal.value?.isOpen || false}
+        filePath={fileConflictModal.value?.filePath || ''}
+        onReplace={fileConflictModal.value?.onReplace || (() => {})}
+        onSkip={fileConflictModal.value?.onSkip || (() => {})}
+        onReplaceAll={fileConflictModal.value?.onReplaceAll || (() => {})}
+        onSkipAll={fileConflictModal.value?.onSkipAll || (() => {})}
+        onAbort={fileConflictModal.value?.onAbort || (() => {})}
+      />
+    </div>
   );
 }

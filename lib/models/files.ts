@@ -1,11 +1,16 @@
-import { join } from 'std/path/join.ts';
-import { resolve } from 'std/path/resolve.ts';
+import { dirname, join, resolve } from '@std/path';
 import { lookup } from 'mrmime';
-import { Cookie, getCookies, setCookie } from 'std/http/cookie.ts';
+import { Cookie, getCookies, setCookie } from '@std/http';
 
 import { AppConfig } from '/lib/config.ts';
 import { Directory, DirectoryFile, FileShare } from '/lib/types.ts';
-import { sortDirectoriesByName, sortEntriesByName, sortFilesByName, TRASH_PATH } from '/lib/utils/files.ts';
+import {
+  bytesFromHumanFileSize,
+  sortDirectoriesByName,
+  sortEntriesByName,
+  sortFilesByName,
+  TRASH_PATH,
+} from '/public/ts/utils/files.ts';
 import Database, { sql } from '/lib/interfaces/database.ts';
 import {
   COOKIE_NAME as AUTH_COOKIE_NAME,
@@ -15,7 +20,7 @@ import {
   resolveCookieDomain,
   verifyAuthJwt,
 } from '/lib/auth.ts';
-import { isRunningLocally } from '/lib/utils/misc.ts';
+import { isRunningLocally } from '/public/ts/utils/misc.ts';
 
 const COOKIE_NAME = `${AUTH_COOKIE_NAME}-file-share`;
 
@@ -37,15 +42,19 @@ export class DirectoryModel {
       ? await FileShareModel.getByParentFilePath(userId, path)
       : [];
 
-    for (const entry of directoryEntries) {
+    const directorySizes = await getDirectorySizes(directoryEntries.map((entry) => join(rootPath, entry.name)));
+
+    for (const [index, entry] of directoryEntries.entries()) {
       const stat = await Deno.stat(join(rootPath, entry.name));
+
+      const directorySize = directorySizes[index];
 
       const directory: Directory = {
         user_id: userId,
         parent_path: path,
         directory_name: entry.name,
         has_write_access: true,
-        size_in_bytes: stat.size,
+        size_in_bytes: directorySize,
         file_share_id: fileShares.find((fileShare) => fileShare.file_path === `${join(path, entry.name)}/`)?.id || null,
         updated_at: stat.mtime || new Date(),
         created_at: stat.birthtime || new Date(),
@@ -55,19 +64,17 @@ export class DirectoryModel {
     }
 
     directories.sort(sortDirectoriesByName);
-
     return directories;
   }
 
   static async create(userId: string, path: string, name: string): Promise<boolean> {
-    await ensureUserPathIsValidAndSecurelyAccessible(userId, join(path, name));
-
-    const rootPath = join(await AppConfig.getFilesRootPath(), userId, path);
-
     try {
-      await Deno.mkdir(join(rootPath, name), { recursive: true });
+      const targetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, path, name);
+      await Deno.mkdir(targetPath, { recursive: true });
     } catch (error) {
-      console.error(error);
+      if ((error as Error).message !== 'Invalid file path') {
+        console.error(error);
+      }
       return false;
     }
 
@@ -129,7 +136,11 @@ export class DirectoryModel {
       const output = new TextDecoder().decode(stdout);
       const matchingDirectories = output.split('\n').map((directoryPath) => directoryPath.trim()).filter(Boolean);
 
-      for (const relativeDirectoryPath of matchingDirectories) {
+      const directorySizes = await getDirectorySizes(
+        matchingDirectories.map((relativeDirectoryPath) => join(rootPath, relativeDirectoryPath)),
+      );
+
+      for (const [index, relativeDirectoryPath] of matchingDirectories.entries()) {
         const fileShares = (await AppConfig.isPublicFileSharingAllowed())
           ? await FileShareModel.getByParentFilePath(userId, relativeDirectoryPath)
           : [];
@@ -142,12 +153,14 @@ export class DirectoryModel {
           parentPath = '/';
         }
 
+        const directorySize = directorySizes[index];
+
         const directory: Directory = {
           user_id: userId,
           parent_path: parentPath,
           directory_name: directoryName,
           has_write_access: true,
-          size_in_bytes: stat.size,
+          size_in_bytes: directorySize,
           file_share_id: fileShares.find((fileShare) =>
             fileShare.file_path === `${join(relativeDirectoryPath, directoryName)}/`
           )?.id || null,
@@ -199,7 +212,6 @@ export class FileModel {
     }
 
     files.sort(sortFilesByName);
-
     return files;
   }
 
@@ -208,10 +220,24 @@ export class FileModel {
     path: string,
     name: string,
     contents: string | ArrayBuffer,
-  ): Promise<boolean> {
-    await ensureUserPathIsValidAndSecurelyAccessible(userId, join(path, name));
+    overwrite = false,
+  ): Promise<{ success: boolean; alreadyExists?: boolean }> {
+    let targetPath: string;
 
-    const rootPath = join(await AppConfig.getFilesRootPath(), userId, path);
+    try {
+      targetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, path, name);
+    } catch (error) {
+      if ((error as Error).message !== 'Invalid file path') {
+        console.error(error);
+      }
+      return { success: false };
+    }
+
+    const rootPath = dirname(targetPath);
+    const userRootPath = join(await AppConfig.getFilesRootPath(), userId);
+
+    // An overwrite is written next to the chunked uploads and renamed over the target once complete, so a failed Replace can't truncate the existing file.
+    const writePath = overwrite ? join(userRootPath, '.chunk-uploads', crypto.randomUUID()) : targetPath;
 
     try {
       // Ensure the directory exist, if being requested
@@ -223,17 +249,30 @@ export class FileModel {
         }
       }
 
+      if (overwrite) {
+        await Deno.mkdir(join(userRootPath, '.chunk-uploads'), { recursive: true });
+      }
+
       if (typeof contents === 'string') {
-        await Deno.writeTextFile(join(rootPath, name), contents, { append: false, createNew: true });
+        await Deno.writeTextFile(writePath, contents, { append: false, createNew: true });
       } else {
-        await Deno.writeFile(join(rootPath, name), new Uint8Array(contents), { append: false, createNew: true });
+        await Deno.writeFile(writePath, new Uint8Array(contents), { append: false, createNew: true });
+      }
+
+      if (overwrite) {
+        await Deno.rename(writePath, targetPath);
       }
     } catch (error) {
       console.error(error);
-      return false;
+
+      if (overwrite) {
+        await Deno.remove(writePath).catch(() => {});
+      }
+
+      return { success: false, alreadyExists: error instanceof Deno.errors.AlreadyExists };
     }
 
-    return true;
+    return { success: true };
   }
 
   static async update(
@@ -242,14 +281,13 @@ export class FileModel {
     name: string,
     contents: string,
   ): Promise<boolean> {
-    await ensureUserPathIsValidAndSecurelyAccessible(userId, join(path, name));
-
-    const rootPath = join(await AppConfig.getFilesRootPath(), userId, path);
-
     try {
-      await Deno.writeTextFile(join(rootPath, name), contents, { append: false, createNew: false });
+      const targetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, path, name);
+      await Deno.writeTextFile(targetPath, contents, { append: false, createNew: false });
     } catch (error) {
-      console.error(error);
+      if ((error as Error).message !== 'Invalid file path') {
+        console.error(error);
+      }
       return false;
     }
 
@@ -261,15 +299,15 @@ export class FileModel {
     path: string,
     name?: string,
   ): Promise<{ success: boolean; contents?: Uint8Array; contentType?: string; byteSize?: number }> {
-    await ensureUserPathIsValidAndSecurelyAccessible(userId, join(path, name || ''));
-
-    const rootPath = join(await AppConfig.getFilesRootPath(), userId, path);
-
     try {
-      const stat = await Deno.stat(join(rootPath, name || ''));
+      const targetPath = name
+        ? await ensureUserPathIsValidAndSecurelyAccessible(userId, path, name)
+        : await ensureUserPathIsValidAndSecurelyAccessible(userId, path);
+
+      const stat = await Deno.stat(targetPath);
 
       if (stat) {
-        const contents = await Deno.readFile(join(rootPath, name || ''));
+        const contents = await Deno.readFile(targetPath);
 
         const extension = (name || path).split('.').slice(-1).join('').toLowerCase();
 
@@ -283,7 +321,9 @@ export class FileModel {
         };
       }
     } catch (error) {
-      console.error(error);
+      if ((error as Error).message !== 'Invalid file path') {
+        console.error(error);
+      }
     }
 
     return {
@@ -589,19 +629,28 @@ export class FileShareModel {
  * Ensures the user path is valid and securely accessible (meaning it's not trying to access files outside of the user's root directory).
  * Does not check if the path exists.
  *
+ * Segments are joined onto the user root in one step. Joining them first collapses `..` against `/` and the check then looks at a different path than the filesystem call.
+ *
  * @param userId - The user ID
- * @param path - The relative path (user-provided) to check
+ * @param pathSegments - Path segments relative to the user's root
+ * @returns The resolved absolute path
  */
-export async function ensureUserPathIsValidAndSecurelyAccessible(userId: string, path: string): Promise<void> {
-  const userRootPath = join(await AppConfig.getFilesRootPath(), userId, '/');
+export async function ensureUserPathIsValidAndSecurelyAccessible(
+  userId: string,
+  ...pathSegments: string[]
+): Promise<string> {
+  const userRootPath = resolve(join(await AppConfig.getFilesRootPath(), userId));
+  const fullPath = resolve(join(userRootPath, ...pathSegments));
 
-  const fullPath = join(userRootPath, path);
+  // Normalize path separators for consistent comparison on Windows
+  const normalizedUserRootPath = `${userRootPath.replaceAll('\\', '/')}/`;
+  const normalizedFullPath = `${fullPath.replaceAll('\\', '/')}/`;
 
-  const resolvedFullPath = `${resolve(fullPath)}/`;
-
-  if (!resolvedFullPath.startsWith(userRootPath)) {
+  if (!normalizedFullPath.startsWith(normalizedUserRootPath)) {
     throw new Error('Invalid file path');
   }
+
+  return fullPath;
 }
 
 /**
@@ -610,24 +659,35 @@ export async function ensureUserPathIsValidAndSecurelyAccessible(userId: string,
  *
  * @param userId - The user ID
  * @param fileSharePath - The file share path
- * @param path - The relative path (user-provided) to check
+ * @param pathSegments - Path segments relative to the file share, joined onto it in one step
  */
 export async function ensureFileSharePathIsValidAndSecurelyAccessible(
   userId: string,
   fileSharePath: string,
-  path: string,
+  ...pathSegments: string[]
 ): Promise<void> {
   await ensureUserPathIsValidAndSecurelyAccessible(userId, fileSharePath);
 
-  const userRootPath = join(await AppConfig.getFilesRootPath(), userId, '/');
+  const fileShareRootPath = resolve(join(await AppConfig.getFilesRootPath(), userId, fileSharePath));
+  const fullPath = resolve(join(fileShareRootPath, ...pathSegments));
 
-  const fileShareRootPath = join(userRootPath, fileSharePath);
+  // Normalize path separators for consistent comparison on Windows
+  const normalizedFileShareRootPath = fileShareRootPath.replaceAll('\\', '/');
+  const normalizedFullPath = fullPath.replaceAll('\\', '/');
 
-  const fullPath = join(fileShareRootPath, path);
+  if (fileSharePath.endsWith('/')) {
+    const sharePrefix = normalizedFileShareRootPath.endsWith('/')
+      ? normalizedFileShareRootPath
+      : `${normalizedFileShareRootPath}/`;
 
-  const resolvedFullPath = `${resolve(fullPath)}/`;
+    if (!`${normalizedFullPath}/`.startsWith(sharePrefix)) {
+      throw new Error('Invalid file path');
+    }
 
-  if (!resolvedFullPath.startsWith(fileShareRootPath)) {
+    return;
+  }
+
+  if (normalizedFullPath !== normalizedFileShareRootPath) {
     throw new Error('Invalid file path');
   }
 }
@@ -677,16 +737,14 @@ async function renameDirectoryOrFile(
   oldName: string,
   newName: string,
 ): Promise<boolean> {
-  await ensureUserPathIsValidAndSecurelyAccessible(userId, join(oldPath, oldName));
-  await ensureUserPathIsValidAndSecurelyAccessible(userId, join(newPath, newName));
-
-  const oldRootPath = join(await AppConfig.getFilesRootPath(), userId, oldPath);
-  const newRootPath = join(await AppConfig.getFilesRootPath(), userId, newPath);
-
   try {
-    await Deno.rename(join(oldRootPath, oldName), join(newRootPath, newName));
+    const oldTargetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, oldPath, oldName);
+    const newTargetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, newPath, newName);
+    await Deno.rename(oldTargetPath, newTargetPath);
   } catch (error) {
-    console.error(error);
+    if ((error as Error).message !== 'Invalid file path') {
+      console.error(error);
+    }
     return false;
   }
 
@@ -694,16 +752,36 @@ async function renameDirectoryOrFile(
 }
 
 async function deleteDirectoryOrFile(userId: string, path: string, name: string): Promise<boolean> {
-  await ensureUserPathIsValidAndSecurelyAccessible(userId, join(path, name));
+  let targetPath: string;
 
-  const rootPath = join(await AppConfig.getFilesRootPath(), userId, path);
+  try {
+    targetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, path, name);
+  } catch (error) {
+    if ((error as Error).message !== 'Invalid file path') {
+      console.error(error);
+    }
+    return false;
+  }
+
+  const fileShares = (await AppConfig.isPublicFileSharingAllowed())
+    ? await FileShareModel.getByParentFilePath(userId, path)
+    : [];
+
+  const fileSharesForPath = fileShares.filter((fileShare) =>
+    fileShare.file_path === `${join(path, name)}/` || fileShare.file_path === join(path, name)
+  );
 
   try {
     if (path.startsWith(TRASH_PATH)) {
-      await Deno.remove(join(rootPath, name), { recursive: true });
+      await Deno.remove(targetPath, { recursive: true });
     } else {
-      const trashPath = join(await AppConfig.getFilesRootPath(), userId, TRASH_PATH);
-      await Deno.rename(join(rootPath, name), join(trashPath, name));
+      const trashTargetPath = await ensureUserPathIsValidAndSecurelyAccessible(userId, TRASH_PATH, name);
+      await Deno.rename(targetPath, trashTargetPath);
+    }
+
+    // Delete all file shares for this path
+    for (const fileShare of fileSharesForPath) {
+      await FileShareModel.delete(fileShare.id);
     }
   } catch (error) {
     console.error(error);
@@ -747,4 +825,194 @@ export async function getPathInfo(userId: string, path: string): Promise<{ isDir
     isDirectory: stat.isDirectory,
     isFile: stat.isFile,
   };
+}
+
+async function getDirectorySizeFallback(path: string, signal: AbortSignal): Promise<number> {
+  let totalSize = 0;
+  try {
+    for await (const entry of Deno.readDir(path)) {
+      signal.throwIfAborted();
+      const entryPath = join(path, entry.name);
+      const stat = await Deno.lstat(entryPath);
+      if (stat.isDirectory) {
+        totalSize += await getDirectorySizeFallback(entryPath, signal);
+      } else {
+        totalSize += stat.size;
+      }
+    }
+  } catch (error) {
+    if (signal.aborted) {
+      throw error;
+    }
+
+    console.error(error);
+  }
+  return totalSize;
+}
+
+const DIRECTORY_SIZE_WAIT_IN_MILLISECONDS = 1_000;
+const DIRECTORY_SIZE_TIMEOUT_IN_MILLISECONDS = 5 * 60_000;
+const SLOW_DIRECTORY_SIZE_MAX_AGE_IN_MILLISECONDS = 10 * 60_000;
+const MAX_RUNNING_DIRECTORY_SIZES = 8;
+const MAX_CACHED_DIRECTORY_SIZES = 1_000;
+
+// NOTE: We're using `-h` (human readable) and parsing the output because that's more stable than `-B 1B` across different systems for a reliable byte size.
+async function calculateDirectorySizeWithDu(path: string, signal: AbortSignal): Promise<number> {
+  let output: Deno.CommandOutput;
+
+  try {
+    // Listings include directory symlinks; -H sizes their targets without following links inside the tree.
+    output = await new Deno.Command(`du`, { args: [`-shH`, path], signal }).output();
+  } catch (error) {
+    // Only walk the tree when "du" isn't installed (looking at Windows, non WSL, mostly), as it's much slower than "du"
+    if (error instanceof Deno.errors.NotFound) {
+      return getDirectorySizeFallback(path, signal);
+    }
+
+    throw error;
+  }
+
+  signal.throwIfAborted();
+
+  const value = new TextDecoder().decode(output.stdout).split('\t')[0].trim();
+
+  if (output.code !== 0) {
+    const error = new Error(new TextDecoder().decode(output.stderr) || `"du" exited with code ${output.code}`);
+
+    if (!value) {
+      throw error;
+    }
+
+    // "du" still prints the size of what it could read, e.g. past an unreadable subdirectory
+    console.error(error);
+  }
+
+  const number = Number.parseFloat(value.match(/\d+(\.\d+)?/)?.[0] || '0');
+  const unit = value.match(/[A-Z]+/)?.[0] || 'B'.toUpperCase();
+
+  return bytesFromHumanFileSize(`${number} ${unit}B`);
+}
+
+// Null only when it took too long, so a failure doesn't sort as the biggest directory or zip as a big one
+async function calculateDirectorySize(path: string): Promise<number | null> {
+  const controller = new AbortController();
+  const commandTimeout = setTimeout(() => controller.abort(), DIRECTORY_SIZE_TIMEOUT_IN_MILLISECONDS);
+
+  try {
+    return await calculateDirectorySizeWithDu(path, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return null;
+    }
+
+    console.error(error);
+    return 0;
+  } finally {
+    clearTimeout(commandTimeout);
+  }
+}
+
+interface CachedDirectorySize {
+  sizeInBytes: number;
+  calculatedAt: number;
+}
+
+// Only slow directories are cached, so fast ones stay current after uploads/deletes
+const cachedDirectorySizes = new Map<string, CachedDirectorySize>();
+const directorySizesInProgress = new Map<string, Promise<number | null>>();
+
+// Evicts the oldest measurement, so paths that are renamed, deleted or never listed again don't stay in memory
+export function cacheDirectorySize(path: string, sizeInBytes: number) {
+  cachedDirectorySizes.delete(path);
+  cachedDirectorySizes.set(path, { sizeInBytes, calculatedAt: Date.now() });
+
+  if (cachedDirectorySizes.size > MAX_CACHED_DIRECTORY_SIZES) {
+    const [oldestPath] = cachedDirectorySizes.keys();
+    cachedDirectorySizes.delete(oldestPath);
+  }
+}
+
+// Null once too many are running, since each one keeps going after its listing stops waiting
+function startCalculatingDirectorySize(path: string): Promise<number | null> | null {
+  const inProgress = directorySizesInProgress.get(path);
+
+  if (inProgress) {
+    return inProgress;
+  }
+
+  if (directorySizesInProgress.size >= MAX_RUNNING_DIRECTORY_SIZES) {
+    return null;
+  }
+
+  const calculation = (async () => {
+    const startedAt = Date.now();
+
+    try {
+      const sizeInBytes = await calculateDirectorySize(path);
+
+      if (sizeInBytes !== null) {
+        if (Date.now() - startedAt >= DIRECTORY_SIZE_WAIT_IN_MILLISECONDS) {
+          cacheDirectorySize(path, sizeInBytes);
+        } else {
+          cachedDirectorySizes.delete(path);
+        }
+      }
+
+      return sizeInBytes;
+    } finally {
+      directorySizesInProgress.delete(path);
+    }
+  })();
+
+  directorySizesInProgress.set(path, calculation);
+
+  return calculation;
+}
+
+/**
+ * Gets the size of a directory, or its last known size (or null) if "du" takes too long, in which case it continues in the background, or if too many are already running.
+ *
+ * @param path - The full path of the directory
+ */
+export async function getDirectorySize(path: string): Promise<number | null> {
+  const cached = cachedDirectorySizes.get(path);
+
+  if (cached && Date.now() - cached.calculatedAt < SLOW_DIRECTORY_SIZE_MAX_AGE_IN_MILLISECONDS) {
+    return cached.sizeInBytes;
+  }
+
+  const calculation = startCalculatingDirectorySize(path);
+
+  if (!calculation) {
+    return cached?.sizeInBytes ?? null;
+  }
+
+  const wait = Promise.withResolvers<undefined>();
+  const waitTimeout = setTimeout(() => wait.resolve(undefined), DIRECTORY_SIZE_WAIT_IN_MILLISECONDS);
+
+  const sizeInBytes = await Promise.race([calculation, wait.promise]);
+
+  clearTimeout(waitTimeout);
+
+  if (sizeInBytes === undefined) {
+    return cached?.sizeInBytes ?? null;
+  }
+
+  return sizeInBytes;
+}
+
+// A few at a time, since a directory can have hundreds of subdirectories, each spawning "du"
+export async function getDirectorySizes(paths: string[]): Promise<(number | null)[]> {
+  const directorySizes: (number | null)[] = [];
+  let nextIndex = 0;
+
+  async function sizeRemainingPaths() {
+    for (let index = nextIndex++; index < paths.length; index = nextIndex++) {
+      directorySizes[index] = await getDirectorySize(paths[index]);
+    }
+  }
+
+  await Promise.all(Array.from({ length: MAX_RUNNING_DIRECTORY_SIZES }, sizeRemainingPaths));
+
+  return directorySizes;
 }

@@ -1,7 +1,6 @@
-import { createDAVClient } from 'tsdav';
-
+import { createDAVClient } from '/lib/models/dav.js';
 import { AppConfig } from '/lib/config.ts';
-import { parseVCard } from '/lib/utils/contacts.ts';
+import { parseVCard } from '/public/ts/utils/contacts.ts';
 
 interface DAVObject extends Record<string, any> {
   data?: string;
@@ -139,9 +138,19 @@ export class ContactModel {
 
     const addressBooks: AddressBook[] = davAddressBooks.map((davAddressBook) => {
       const uid = davAddressBook.url.split('/').filter(Boolean).pop()!;
+      let displayName = davAddressBook.displayName;
+
+      if (displayName) {
+        try {
+          displayName = decodeURIComponent(displayName);
+        } catch {
+          // Other CardDAV clients can store names with literal percent signs.
+        }
+      }
 
       return {
         ...davAddressBook,
+        displayName,
         uid,
       };
     });

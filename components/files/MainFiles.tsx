@@ -1,38 +1,42 @@
 import { useSignal } from '@preact/signals';
 
 import { Directory, DirectoryFile } from '/lib/types.ts';
-import { ResponseBody as UploadResponseBody } from '/routes/api/files/upload.tsx';
-import { RequestBody as RenameRequestBody, ResponseBody as RenameResponseBody } from '/routes/api/files/rename.tsx';
-import { RequestBody as MoveRequestBody, ResponseBody as MoveResponseBody } from '/routes/api/files/move.tsx';
-import { RequestBody as DeleteRequestBody, ResponseBody as DeleteResponseBody } from '/routes/api/files/delete.tsx';
+import { formatUploadError, SortColumn, sortDirectories, sortFiles, SortOrder } from '/public/ts/utils/files.ts';
+import { postToUploadServiceWorker } from '/public/ts/service-worker.ts';
+import { RequestBody as RenameRequestBody, ResponseBody as RenameResponseBody } from '/pages/api/files/rename.ts';
+import { RequestBody as MoveRequestBody, ResponseBody as MoveResponseBody } from '/pages/api/files/move.ts';
+import { RequestBody as DeleteRequestBody, ResponseBody as DeleteResponseBody } from '/pages/api/files/delete.ts';
 import {
   RequestBody as CreateDirectoryRequestBody,
   ResponseBody as CreateDirectoryResponseBody,
-} from '/routes/api/files/create-directory.tsx';
+} from '/pages/api/files/create-directory.ts';
 import {
   RequestBody as RenameDirectoryRequestBody,
   ResponseBody as RenameDirectoryResponseBody,
-} from '/routes/api/files/rename-directory.tsx';
+} from '/pages/api/files/rename-directory.ts';
 import {
   RequestBody as MoveDirectoryRequestBody,
   ResponseBody as MoveDirectoryResponseBody,
-} from '/routes/api/files/move-directory.tsx';
+} from '/pages/api/files/move-directory.ts';
 import {
   RequestBody as DeleteDirectoryRequestBody,
   ResponseBody as DeleteDirectoryResponseBody,
-} from '/routes/api/files/delete-directory.tsx';
+} from '/pages/api/files/delete-directory.ts';
 import {
   RequestBody as CreateShareRequestBody,
   ResponseBody as CreateShareResponseBody,
-} from '/routes/api/files/create-share.tsx';
+} from '/pages/api/files/create-share.ts';
 import {
   RequestBody as UpdateShareRequestBody,
   ResponseBody as UpdateShareResponseBody,
-} from '/routes/api/files/update-share.tsx';
+} from '/pages/api/files/update-share.ts';
 import {
   RequestBody as DeleteShareRequestBody,
   ResponseBody as DeleteShareResponseBody,
-} from '/routes/api/files/delete-share.tsx';
+} from '/pages/api/files/delete-share.ts';
+import { useUploadQueue } from './useUploadQueue.ts';
+import { useDragAndDropUpload } from './useDragAndDropUpload.ts';
+import FileConflictModal from './FileConflictModal.tsx';
 import SearchFiles from './SearchFiles.tsx';
 import ListFiles from './ListFiles.tsx';
 import FilesBreadcrumb from './FilesBreadcrumb.tsx';
@@ -48,7 +52,11 @@ interface MainFilesProps {
   initialPath: string;
   baseUrl: string;
   isFileSharingAllowed: boolean;
+  areDirectoryDownloadsAllowed: boolean;
   fileShareId?: string;
+  initialSortBy?: SortColumn;
+  initialSortOrder?: SortOrder;
+  uploadSessionTag?: string;
 }
 
 export default function MainFiles(
@@ -58,16 +66,21 @@ export default function MainFiles(
     initialPath,
     baseUrl,
     isFileSharingAllowed,
+    areDirectoryDownloadsAllowed,
     fileShareId,
+    initialSortBy = 'name',
+    initialSortOrder = 'asc',
+    uploadSessionTag,
   }: MainFilesProps,
 ) {
   const isAdding = useSignal<boolean>(false);
-  const isUploading = useSignal<boolean>(false);
   const isDeleting = useSignal<boolean>(false);
   const isUpdating = useSignal<boolean>(false);
   const directories = useSignal<Directory[]>(initialDirectories);
   const files = useSignal<DirectoryFile[]>(initialFiles);
   const path = useSignal<string>(initialPath);
+  const sortBy = useSignal<SortColumn>(initialSortBy);
+  const sortOrder = useSignal<SortOrder>(initialSortOrder);
   const chosenDirectories = useSignal<Pick<Directory, 'parent_path' | 'directory_name'>[]>([]);
   const chosenFiles = useSignal<Pick<DirectoryFile, 'parent_path' | 'file_name'>[]>([]);
   const isAnyItemChosen = chosenDirectories.value.length > 0 || chosenFiles.value.length > 0;
@@ -84,6 +97,80 @@ export default function MainFiles(
   const createShareModal = useSignal<{ isOpen: boolean; filePath: string; password?: string } | null>(null);
   const manageShareModal = useSignal<{ isOpen: boolean; fileShareId: string } | null>(null);
 
+  // Directory creation progress state
+  const isCreatingDirectories = useSignal<boolean>(false);
+  const currentDirectoryName = useSignal<string>('');
+
+  // Existing files are handled by useDragAndDropUpload's conflict prompt, so the queue doesn't skip them itself.
+  const { isUploading, uploadProgress, uploadError, enqueueUpload } = useUploadQueue({
+    isEnabled: !fileShareId,
+    path,
+    files,
+    directories,
+    uploadSessionTag,
+    uploadKind: 'file',
+    checkExistingFiles: false,
+  });
+
+  const {
+    isResolvingConflicts,
+    resolveProgress,
+    skippedFilesNotice,
+    isDraggingOver,
+    fileConflictModal,
+    uploadFiles,
+    handleDragEnter,
+    handleDragLeave,
+    handleDragOver,
+    handleDrop,
+  } = useDragAndDropUpload({
+    path,
+    uploadError,
+    enqueueUpload,
+    onBeforeUpload: () => {
+      areNewOptionsOpen.value = false;
+    },
+    onEmptyDirectory: createDirectoryFromPath,
+    sessionTag: uploadSessionTag ?? '',
+  });
+
+  function notifyDirectoryGone(parentPath: string, name: string) {
+    return postToUploadServiceWorker({
+      type: 'DIRECTORY_DELETED',
+      sessionTag: uploadSessionTag ?? '',
+      path: `${parentPath}${name}/`,
+    });
+  }
+
+  function onClickSort(column: SortColumn) {
+    let newSortOrder: SortOrder = 'asc';
+
+    if (sortBy.value === column) {
+      newSortOrder = sortOrder.value === 'asc' ? 'desc' : 'asc';
+    } else {
+      newSortOrder = 'asc';
+    }
+
+    sortBy.value = column;
+    sortOrder.value = newSortOrder;
+
+    const sortOptions = { sortBy: column, sortOrder: newSortOrder };
+    directories.value = sortDirectories(directories.value, sortOptions);
+    files.value = sortFiles(files.value, sortOptions);
+
+    const url = new URL(window.location.href);
+    url.searchParams.set('sortBy', column);
+    url.searchParams.set('sortOrder', newSortOrder);
+    window.history.replaceState({}, '', url.toString());
+
+    if (!fileShareId) {
+      fetch('/api/files/update-sort', {
+        method: 'POST',
+        body: JSON.stringify({ sortBy: column, sortOrder: newSortOrder }),
+      }).catch(console.error);
+    }
+  }
+
   function onClickUploadFile(uploadDirectory = false) {
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
@@ -99,57 +186,54 @@ export default function MainFiles(
 
     fileInput.onchange = async (event) => {
       const chosenFilesList = (event.target as HTMLInputElement)?.files!;
-
       const chosenFiles = Array.from(chosenFilesList);
 
-      isUploading.value = true;
-
-      for (const chosenFile of chosenFiles) {
-        if (!chosenFile) {
-          continue;
-        }
-
-        areNewOptionsOpen.value = false;
-
-        const requestBody = new FormData();
-        requestBody.set('path_in_view', path.value);
-        requestBody.set('parent_path', path.value);
-        requestBody.set('name', chosenFile.name);
-        requestBody.set('contents', chosenFile);
-
-        // Keep directory structure if the file comes from a chosen directory
-        if (chosenFile.webkitRelativePath) {
-          const directoryPath = chosenFile.webkitRelativePath.replace(chosenFile.name, '');
-
-          // We don't need to worry about path joining here, the API will handle it (and make sure it's secure)
-          requestBody.set('parent_path', `${path.value}${directoryPath}`);
-        }
-
-        try {
-          const response = await fetch(`/api/files/upload`, {
-            method: 'POST',
-            body: requestBody,
-          });
-
-          if (!response.ok) {
-            throw new Error(`Failed to upload file. ${response.statusText} ${await response.text()}`);
-          }
-
-          const result = await response.json() as UploadResponseBody;
-
-          if (!result.success) {
-            throw new Error('Failed to upload file!');
-          }
-
-          files.value = [...result.newFiles];
-          directories.value = [...result.newDirectories];
-        } catch (error) {
-          console.error(error);
-        }
+      if (chosenFiles.length === 0) {
+        return;
       }
 
-      isUploading.value = false;
+      await uploadFiles(chosenFiles);
     };
+  }
+
+  // Create a directory from a relative path
+  async function createDirectoryFromPath(dirPath: string, pathInView: string) {
+    try {
+      isCreatingDirectories.value = true;
+      currentDirectoryName.value = dirPath;
+
+      const requestBody: CreateDirectoryRequestBody = {
+        parentPath: pathInView,
+        name: dirPath, // The API should handle nested path creation
+      };
+
+      const response = await fetch(`/api/files/create-directory`, {
+        method: 'POST',
+        body: JSON.stringify(requestBody),
+      });
+
+      if (!response.ok) {
+        throw new Error(`Failed to create directory. ${response.statusText} ${await response.text()}`);
+      }
+
+      const result = await response.json() as CreateDirectoryResponseBody;
+
+      // The endpoint answers 200 with success: false when mkdir fails (e.g. a file already has that name).
+      if (!result.success) {
+        throw new Error('Failed to create directory!');
+      }
+
+      // The user may have navigated away since the drop.
+      if (pathInView === path.value) {
+        directories.value = [...result.newDirectories];
+      }
+    } catch (error) {
+      console.error(`Failed to create directory ${dirPath}:`, error);
+      uploadError.value = `(${dirPath}): ${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      isCreatingDirectories.value = false;
+      currentDirectoryName.value = '';
+    }
   }
 
   function onClickCreateDirectory() {
@@ -268,6 +352,8 @@ export default function MainFiles(
       }
 
       directories.value = [...result.newDirectories];
+
+      await notifyDirectoryGone(requestBody.parentPath, requestBody.oldName);
     } catch (error) {
       console.error(error);
     }
@@ -366,6 +452,8 @@ export default function MainFiles(
       }
 
       directories.value = [...result.newDirectories];
+
+      await notifyDirectoryGone(requestBody.oldParentPath, requestBody.name);
     } catch (error) {
       console.error(error);
     }
@@ -411,6 +499,21 @@ export default function MainFiles(
     moveDirectoryOrFileModal.value = null;
   }
 
+  function onClickDownloadDirectory(parentPath: string, name: string) {
+    // Create download URL with proper path encoding
+    const downloadUrl = `/api/files/download-directory?parentPath=${encodeURIComponent(parentPath)}&name=${
+      encodeURIComponent(name)
+    }`;
+
+    // Create a temporary anchor element to trigger download
+    const link = document.createElement('a');
+    link.href = downloadUrl;
+    link.download = `${name}.zip`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+
   async function onClickDeleteDirectory(parentPath: string, name: string, isBulkDeleting = false) {
     if (isBulkDeleting || confirm('Are you sure you want to delete this directory?')) {
       if (!isBulkDeleting && isDeleting.value) {
@@ -440,6 +543,8 @@ export default function MainFiles(
         }
 
         directories.value = [...result.newDirectories];
+
+        await notifyDirectoryGone(parentPath, name);
       } catch (error) {
         console.error(error);
       }
@@ -704,7 +809,29 @@ export default function MainFiles(
   }
 
   return (
-    <>
+    <div
+      class='relative'
+      {...(!fileShareId
+        ? { onDragEnter: handleDragEnter, onDragLeave: handleDragLeave, onDragOver: handleDragOver, onDrop: handleDrop }
+        : {})}
+    >
+      {/* Drag and drop overlay */}
+      {isDraggingOver.value && !fileShareId && (
+        <div class='fixed inset-0 z-50 bg-black/50 flex items-center justify-center'>
+          <div class='bg-[#51A4FB] text-white p-8 rounded-lg border-2 border-dashed border-white max-w-md text-center'>
+            <img
+              src='/public/images/add.svg'
+              alt='Upload'
+              class='white mx-auto mb-4'
+              width={48}
+              height={48}
+            />
+            <h3 class='text-xl font-semibold mb-2'>Drop files or directories here to upload</h3>
+            <p class='text-sm opacity-90'>Release to upload files to the current directory</p>
+          </div>
+        </div>
+      )}
+
       <section class='flex flex-row items-center justify-between mb-4'>
         <section class='relative inline-block text-left mr-2'>
           <section class='flex flex-row items-center justify-start'>
@@ -724,7 +851,7 @@ export default function MainFiles(
                       onClick={() => toggleBulkOptionsDropdown()}
                     >
                       <img
-                        src={`/images/${areBulkOptionsOpen.value ? 'hide-options' : 'show-options'}.svg`}
+                        src={`/public/images/${areBulkOptionsOpen.value ? 'hide-options' : 'show-options'}.svg`}
                         alt='Bulk actions'
                         class={`white w-5 max-w-5`}
                         width={20}
@@ -734,7 +861,7 @@ export default function MainFiles(
                   </div>
 
                   <div
-                    class={`absolute left-0 z-10 mt-2 w-44 origin-top-left rounded-md bg-slate-700 shadow-lg ring-1 ring-black ring-opacity-15 focus:outline-none ${
+                    class={`absolute left-0 z-10 mt-2 w-44 origin-top-left rounded-md bg-slate-700 shadow-lg ring-1 ring-black/15 focus:outline-none ${
                       !areBulkOptionsOpen.value ? 'hidden' : ''
                     }`}
                     role='menu'
@@ -759,7 +886,12 @@ export default function MainFiles(
         </section>
 
         <section class='flex items-center justify-end'>
-          <FilesBreadcrumb path={path.value} fileShareId={fileShareId} />
+          <FilesBreadcrumb
+            path={path.value}
+            fileShareId={fileShareId}
+            sortBy={sortBy.value}
+            sortOrder={sortOrder.value}
+          />
 
           {!fileShareId
             ? (
@@ -775,9 +907,14 @@ export default function MainFiles(
                     onClick={() => toggleNewOptionsDropdown()}
                   >
                     <img
-                      src='/images/add.svg'
+                      src='/public/images/add.svg'
                       alt='Add new file or directory'
-                      class={`white ${isAdding.value || isUploading.value ? 'animate-spin' : ''}`}
+                      class={`white ${
+                        isAdding.value || isUploading.value || isCreatingDirectories.value ||
+                          isResolvingConflicts.value
+                          ? 'animate-spin'
+                          : ''
+                      }`}
                       width={20}
                       height={20}
                     />
@@ -785,7 +922,7 @@ export default function MainFiles(
                 </div>
 
                 <div
-                  class={`absolute right-0 z-10 mt-2 w-44 origin-top-right rounded-md bg-slate-700 shadow-lg ring-1 ring-black ring-opacity-15 focus:outline-none ${
+                  class={`absolute right-0 z-10 mt-2 w-44 origin-top-right rounded-md bg-slate-700 shadow-lg ring-1 ring-black/15 focus:outline-none ${
                     !areNewOptionsOpen.value ? 'hidden' : ''
                   }`}
                   role='menu'
@@ -839,7 +976,11 @@ export default function MainFiles(
           onClickDeleteFile={onClickDeleteFile}
           onClickCreateShare={isFileSharingAllowed ? onClickCreateShare : undefined}
           onClickOpenManageShare={isFileSharingAllowed ? onClickOpenManageShare : undefined}
+          onClickDownloadDirectory={areDirectoryDownloadsAllowed ? onClickDownloadDirectory : undefined}
           fileShareId={fileShareId}
+          sortBy={sortBy.value}
+          sortOrder={sortOrder.value}
+          onClickSort={onClickSort}
         />
 
         <span
@@ -848,33 +989,73 @@ export default function MainFiles(
           {isDeleting.value
             ? (
               <>
-                <img src='/images/loading.svg' class='white mr-2' width={18} height={18} />Deleting...
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />Deleting...
               </>
             )
             : null}
           {isAdding.value
             ? (
               <>
-                <img src='/images/loading.svg' class='white mr-2' width={18} height={18} />Creating...
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />Creating...
+              </>
+            )
+            : null}
+          {isCreatingDirectories.value
+            ? (
+              <>
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />
+                Creating directory {currentDirectoryName.value}...
+              </>
+            )
+            : null}
+          {isResolvingConflicts.value
+            ? (
+              <>
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />
+                {resolveProgress.value || 'Preparing upload...'}
               </>
             )
             : null}
           {isUploading.value
             ? (
               <>
-                <img src='/images/loading.svg' class='white mr-2' width={18} height={18} />Uploading...
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />
+                <span class='truncate min-w-0'>{uploadProgress.value || 'Uploading...'}</span>
               </>
             )
             : null}
           {isUpdating.value
             ? (
               <>
-                <img src='/images/loading.svg' class='white mr-2' width={18} height={18} />Updating...
+                <img src='/public/images/loading.svg' class='white mr-2' width={18} height={18} />Updating...
               </>
             )
             : null}
-          {!isDeleting.value && !isAdding.value && !isUploading.value && !isUpdating.value ? <>&nbsp;</> : null}
+          {!isDeleting.value && !isAdding.value && !isCreatingDirectories.value && !isResolvingConflicts.value &&
+              !isUploading.value && !isUpdating.value
+            ? <>&nbsp;</>
+            : null}
         </span>
+
+        {uploadError.value
+          ? (
+            <span class='flex justify-end items-center text-sm mt-1 mx-2 text-red-400'>
+              <span class='truncate min-w-0' title={formatUploadError(uploadError.value)}>
+                {formatUploadError(uploadError.value)}
+              </span>
+            </span>
+          )
+          : null}
+
+        {skippedFilesNotice.value
+          ? (
+            <span class='flex justify-end items-center text-sm mt-1 mx-2 text-red-400'>
+              <span class='truncate min-w-0' title={`Upload partially successful: ${skippedFilesNotice.value}`}>
+                Upload partially successful: {skippedFilesNotice.value}
+              </span>
+            </span>
+          )
+          : null}
       </section>
 
       {!fileShareId
@@ -895,6 +1076,16 @@ export default function MainFiles(
           />
         )
         : null}
+
+      <FileConflictModal
+        isOpen={fileConflictModal.value?.isOpen || false}
+        filePath={fileConflictModal.value?.filePath || ''}
+        onReplace={fileConflictModal.value?.onReplace || (() => {})}
+        onSkip={fileConflictModal.value?.onSkip || (() => {})}
+        onReplaceAll={fileConflictModal.value?.onReplaceAll || (() => {})}
+        onSkipAll={fileConflictModal.value?.onSkipAll || (() => {})}
+        onAbort={fileConflictModal.value?.onAbort || (() => {})}
+      />
 
       {!fileShareId
         ? (
@@ -947,6 +1138,6 @@ export default function MainFiles(
           />
         )
         : null}
-    </>
+    </div>
   );
 }
